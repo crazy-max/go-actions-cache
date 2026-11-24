@@ -3,13 +3,18 @@ package actionscache
 import (
 	"bytes"
 	"context"
+	"encoding/json"
 	"fmt"
 	"io"
 	"log"
+	"math"
 	"net/http"
 	"net/http/httptest"
 	"os"
+	"strings"
 	"testing"
+	"testing/iotest"
+	"testing/synctest"
 	"time"
 
 	"github.com/golang-jwt/jwt/v5"
@@ -30,6 +35,745 @@ func TestCheckResponsePlainText(t *testing.T) {
 	var he HTTPError
 	require.ErrorAs(t, err, &he)
 	require.Equal(t, http.StatusServiceUnavailable, he.StatusCode)
+}
+
+func TestCheckResponseTruncated(t *testing.T) {
+	err := checkResponse(&http.Response{
+		StatusCode: http.StatusServiceUnavailable,
+		Body:       io.NopCloser(iotest.ErrReader(io.ErrUnexpectedEOF)),
+	})
+	require.EqualError(t, err, "unexpected status 503: unexpected EOF")
+	require.ErrorIs(t, err, io.ErrUnexpectedEOF)
+	var he HTTPError
+	require.ErrorAs(t, err, &he)
+	require.Equal(t, http.StatusServiceUnavailable, he.StatusCode)
+}
+
+type roundTripFunc func(*http.Request) (*http.Response, error)
+
+func (f roundTripFunc) RoundTrip(req *http.Request) (*http.Response, error) {
+	return f(req)
+}
+
+func TestRetryResponses(t *testing.T) {
+	for _, tc := range []struct {
+		status   int
+		attempts int
+	}{
+		{
+			status:   http.StatusTooManyRequests,
+			attempts: 2,
+		},
+		{
+			status:   http.StatusBadGateway,
+			attempts: 2,
+		},
+		{
+			status:   http.StatusServiceUnavailable,
+			attempts: 2,
+		},
+		{
+			status:   http.StatusGatewayTimeout,
+			attempts: 2,
+		},
+		{
+			status:   http.StatusForbidden,
+			attempts: 1,
+		},
+		{
+			status:   http.StatusNotImplemented,
+			attempts: 1,
+		},
+	} {
+		t.Run(http.StatusText(tc.status), func(t *testing.T) {
+			synctest.Test(t, func(t *testing.T) {
+				attempts := 0
+				c := &Cache{opt: Opt{
+					Timeout:     time.Minute,
+					BackoffPool: &BackoffPool{},
+					Client: &http.Client{Transport: roundTripFunc(func(req *http.Request) (*http.Response, error) {
+						attempts++
+						body, err := io.ReadAll(req.Body)
+						require.NoError(t, err)
+						require.NoError(t, req.Body.Close())
+						require.Equal(t, "payload", string(body))
+						status := tc.status
+						if attempts > 1 {
+							status = http.StatusOK
+						}
+						return &http.Response{
+							StatusCode: status,
+							Body:       io.NopCloser(bytes.NewBufferString("upstream unavailable")),
+						}, nil
+					})},
+				}}
+				start := time.Now()
+				resp, err := c.doWithRetries(context.Background(), &request{
+					method: http.MethodPost,
+					url:    "https://cache.example/test",
+					body:   func() io.Reader { return bytes.NewBufferString("payload") },
+				})
+				if tc.attempts > 1 {
+					require.NoError(t, err)
+					require.NoError(t, resp.Body.Close())
+					require.GreaterOrEqual(t, time.Since(start), minBackoff/2)
+					require.Less(t, time.Since(start), minBackoff)
+				} else {
+					require.Error(t, err)
+				}
+				require.Equal(t, tc.attempts, attempts)
+			})
+		})
+	}
+}
+
+func TestReserveAfterServerError(t *testing.T) {
+	for _, code := range []int{http.StatusBadGateway, http.StatusServiceUnavailable, http.StatusGatewayTimeout} {
+		t.Run(http.StatusText(code), func(t *testing.T) {
+			synctest.Test(t, func(t *testing.T) {
+				attempts := 0
+				c := &Cache{URL: "https://cache.example", Token: &jwt.Token{}, opt: optsWithDefaults(Opt{
+					BackoffPool: &BackoffPool{},
+					Client: &http.Client{Transport: roundTripFunc(func(req *http.Request) (*http.Response, error) {
+						attempts++
+						status, body := code, "no healthy upstream"
+						if attempts > 1 {
+							status, body = http.StatusConflict, `{"typeKey":"ArtifactCacheItemAlreadyExistsException","message":"already exists"}`
+						}
+						return &http.Response{StatusCode: status, Body: io.NopCloser(bytes.NewBufferString(body))}, nil
+					})},
+				})}
+				_, err := c.reserveV1(t.Context(), "key")
+				require.EqualError(t, err, fmt.Sprintf("retry returned already exists: unexpected status %d: no healthy upstream", code))
+				require.NotErrorIs(t, err, os.ErrExist)
+				require.Equal(t, 2, attempts)
+			})
+		})
+	}
+}
+
+func TestRetryWithSharedPool(t *testing.T) {
+	for _, tc := range []struct {
+		name   string
+		status int
+		header string
+		shared bool
+	}{
+		{
+			name:   "server error",
+			status: http.StatusServiceUnavailable,
+		},
+		{
+			name:   "rate limited with zero delay",
+			status: http.StatusTooManyRequests,
+			header: "0",
+		},
+		{
+			name:   "rate limited with positive delay",
+			status: http.StatusTooManyRequests,
+			header: "1",
+		},
+		{
+			name:   "rate limited without delay",
+			status: http.StatusTooManyRequests,
+			shared: true,
+		},
+		{
+			name:   "rate limited with malformed delay",
+			status: http.StatusTooManyRequests,
+			header: "invalid",
+			shared: true,
+		},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			synctest.Test(t, func(t *testing.T) {
+				attempts := 0
+				c := &Cache{opt: Opt{
+					Timeout:     time.Minute,
+					BackoffPool: &BackoffPool{},
+					Client: &http.Client{Transport: roundTripFunc(func(r *http.Request) (*http.Response, error) {
+						if r.URL.Path == "/retry" {
+							attempts++
+							if attempts == 1 {
+								return &http.Response{StatusCode: tc.status, Header: http.Header{"Retry-After": {tc.header}}, Body: http.NoBody}, nil
+							}
+						}
+						return &http.Response{StatusCode: http.StatusOK, Body: http.NoBody}, nil
+					})},
+				}}
+				done := make(chan error, 1)
+				start := time.Now()
+				go func() {
+					resp, err := c.doWithRetries(t.Context(), &request{method: http.MethodGet, url: "https://cache.example/retry"})
+					if err == nil {
+						resp.Body.Close()
+					}
+					done <- err
+				}()
+				synctest.Wait()
+				time.Sleep(100 * time.Millisecond)
+				resp, err := c.doWithRetries(t.Context(), &request{method: http.MethodGet, url: "https://cache.example/other"})
+				require.NoError(t, err)
+				resp.Body.Close()
+				if tc.shared {
+					require.GreaterOrEqual(t, time.Since(start), minBackoff/2)
+				} else {
+					require.Equal(t, 100*time.Millisecond, time.Since(start))
+				}
+				require.NoError(t, <-done)
+				require.Equal(t, 2, attempts)
+				if tc.header == "1" {
+					require.Equal(t, time.Second, time.Since(start))
+				} else {
+					require.GreaterOrEqual(t, time.Since(start), minBackoff/2)
+				}
+			})
+		})
+	}
+}
+
+func TestLocalRetryHonorsRateLimitGate(t *testing.T) {
+	synctest.Test(t, func(t *testing.T) {
+		pool := &BackoffPool{}
+		attempts := 0
+		c := &Cache{opt: Opt{Timeout: time.Minute, BackoffPool: pool, Client: &http.Client{Transport: roundTripFunc(func(*http.Request) (*http.Response, error) {
+			attempts++
+			if attempts == 1 {
+				return &http.Response{StatusCode: http.StatusServiceUnavailable, Header: http.Header{"Retry-After": {"1"}}, Body: http.NoBody}, nil
+			}
+			return &http.Response{StatusCode: http.StatusOK, Body: http.NoBody}, nil
+		})}}}
+		done := make(chan error, 1)
+		go func() {
+			resp, err := c.doWithRetries(t.Context(), &request{method: http.MethodGet, url: "https://cache.example/test"})
+			if err == nil {
+				resp.Body.Close()
+			}
+			done <- err
+		}()
+		synctest.Wait()
+		time.Sleep(900 * time.Millisecond)
+		pool.Delay()
+		gateOpens := pool.target
+		require.NoError(t, <-done)
+		require.Equal(t, gateOpens, time.Now())
+		require.Equal(t, 2, attempts)
+	})
+}
+
+func TestReserveConflict(t *testing.T) {
+	for _, tc := range []struct {
+		name           string
+		first          int
+		v2             bool
+		conflictStatus int
+		conflictBody   string
+		wantExist      bool
+	}{
+		{
+			name:           "v2 application conflict after outage",
+			first:          http.StatusServiceUnavailable,
+			v2:             true,
+			conflictStatus: http.StatusOK,
+			conflictBody:   `{"ok":false,"message":"cache entry already exists"}`,
+		},
+		{
+			name:           "v2 application conflict without outage",
+			v2:             true,
+			conflictStatus: http.StatusOK,
+			conflictBody:   `{"ok":false,"message":"cache entry already exists"}`,
+		},
+		{
+			name:           "v1 conflict after rate limit",
+			first:          http.StatusTooManyRequests,
+			conflictStatus: http.StatusConflict,
+			conflictBody:   `{"typeKey":"ArtifactCacheItemAlreadyExistsException","message":"already exists"}`,
+			wantExist:      true,
+		},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			synctest.Test(t, func(t *testing.T) {
+				attempts := 0
+				c := &Cache{IsV2: tc.v2, URL: "https://cache.example", Token: &jwt.Token{}, opt: optsWithDefaults(Opt{
+					BackoffPool: &BackoffPool{},
+					Client: &http.Client{Transport: roundTripFunc(func(*http.Request) (*http.Response, error) {
+						attempts++
+						status, body := tc.conflictStatus, tc.conflictBody
+						if tc.first != 0 && attempts == 1 {
+							status, body = tc.first, "unavailable"
+						}
+						return &http.Response{StatusCode: status, Body: io.NopCloser(bytes.NewBufferString(body))}, nil
+					})},
+				})}
+				err := c.Save(t.Context(), "key", nil)
+				var marker reservationConflictError
+				require.False(t, errors.As(err, &marker))
+				require.ErrorContains(t, err, "already exists")
+				require.Equal(t, tc.wantExist, errors.Is(err, os.ErrExist))
+				if tc.first == 0 {
+					require.EqualError(t, err, "failed to reserve cache: cache entry already exists")
+					require.Equal(t, 1, attempts)
+					return
+				}
+				if !tc.wantExist {
+					var he HTTPError
+					require.ErrorAs(t, err, &he)
+					require.Equal(t, tc.first, he.StatusCode)
+				}
+				require.Equal(t, 2, attempts)
+			})
+		})
+	}
+}
+
+func TestReserveServerErrorWithConflictBody(t *testing.T) {
+	attempts := 0
+	c := &Cache{URL: "https://cache.example", Token: &jwt.Token{}, opt: optsWithDefaults(Opt{
+		Timeout:     time.Second,
+		BackoffPool: &BackoffPool{},
+		Client: &http.Client{Transport: roundTripFunc(func(*http.Request) (*http.Response, error) {
+			attempts++
+			return &http.Response{
+				StatusCode: http.StatusServiceUnavailable,
+				Header:     http.Header{"Retry-After": {"100"}},
+				Body:       io.NopCloser(strings.NewReader(`{"typeKey":"ArtifactCacheItemAlreadyExistsException","message":"already exists"}`)),
+			}, nil
+		})},
+	})}
+	_, err := c.reserveV1(t.Context(), "key")
+	var he HTTPError
+	require.ErrorAs(t, err, &he)
+	require.Equal(t, http.StatusServiceUnavailable, he.StatusCode)
+	var conflict reservationConflictError
+	require.False(t, errors.As(err, &conflict))
+	require.NotErrorIs(t, err, os.ErrExist)
+	require.Equal(t, 1, attempts)
+}
+
+func TestMutableRecoversAmbiguousReservation(t *testing.T) {
+	synctest.Test(t, func(t *testing.T) {
+		var keys []string
+		committed := false
+		c := &Cache{URL: "https://cache.example", Token: &jwt.Token{}, opt: optsWithDefaults(Opt{
+			BackoffPool: &BackoffPool{},
+			Client: &http.Client{Transport: roundTripFunc(func(r *http.Request) (*http.Response, error) {
+				status, body := http.StatusOK, ""
+				switch {
+				case r.Method == http.MethodGet:
+					status = http.StatusNoContent
+				case r.Method == http.MethodPost && r.URL.Path == "/_apis/artifactcache/caches":
+					var reservation ReserveCacheReq
+					require.NoError(t, json.NewDecoder(r.Body).Decode(&reservation))
+					keys = append(keys, reservation.Key)
+					switch len(keys) {
+					case 1:
+						status = http.StatusBadGateway
+					case 2:
+						status, body = http.StatusConflict, `{"typeKey":"ArtifactCacheItemAlreadyExistsException","message":"already exists"}`
+					case 3:
+						status, body = http.StatusConflict, `{"message":" Cache Entry Already Exists "}`
+					default:
+						body = `{"cacheId":2}`
+					}
+				case r.Method == http.MethodPatch:
+				case r.Method == http.MethodPost && r.URL.Path == "/_apis/artifactcache/caches/2":
+					committed = true
+				default:
+					t.Errorf("unexpected request %s %s", r.Method, r.URL.Path)
+				}
+				return &http.Response{StatusCode: status, Body: io.NopCloser(bytes.NewBufferString(body))}, nil
+			})},
+		})}
+		err := c.SaveMutable(t.Context(), "key", 0, func(*Entry) (Blob, error) { return NewBlob([]byte("data")), nil })
+		require.NoError(t, err)
+		require.Equal(t, []string{"key#1", "key#1", "key#1", "key#2"}, keys)
+		require.True(t, committed)
+	})
+}
+
+func TestMutableRecoversV2ApplicationConflict(t *testing.T) {
+	synctest.Test(t, func(t *testing.T) {
+		var keys []string
+		c := &Cache{IsV2: true, URL: "https://cache.example", Token: &jwt.Token{}, opt: optsWithDefaults(Opt{
+			BackoffPool: &BackoffPool{},
+			Client: &http.Client{Transport: roundTripFunc(func(r *http.Request) (*http.Response, error) {
+				status, body := http.StatusOK, `{"ok":false}`
+				if strings.HasSuffix(r.URL.Path, "/CreateCacheEntry") {
+					var reservation ReserveCacheReq
+					require.NoError(t, json.NewDecoder(r.Body).Decode(&reservation))
+					keys = append(keys, reservation.Key)
+					switch len(keys) {
+					case 1:
+						status = http.StatusServiceUnavailable
+					case 2, 3:
+						body = `{"ok":false,"message":"cache entry already exists"}`
+					default:
+						body = `{"ok":false,"message":"a conflicting operation already exists"}`
+						require.Len(t, keys, 4)
+					}
+				}
+				return &http.Response{StatusCode: status, Body: io.NopCloser(bytes.NewBufferString(body))}, nil
+			})},
+		})}
+		err := c.SaveMutable(t.Context(), "key", 0, func(*Entry) (Blob, error) { return NewBlob([]byte("data")), nil })
+		require.EqualError(t, err, "failed to reserve cache: a conflicting operation already exists")
+		require.Equal(t, []string{"key#1", "key#1", "key#1", "key#2"}, keys)
+	})
+}
+
+func TestRetryDelayExtendsActiveTimer(t *testing.T) {
+	synctest.Test(t, func(t *testing.T) {
+		pool := &BackoffPool{}
+		pool.Delay()
+		time.Sleep(time.Until(pool.target) - time.Millisecond)
+		pool.Delay()
+		start := time.Now()
+		require.NoError(t, pool.Wait(t.Context(), time.Minute))
+		require.Equal(t, minBackoff/2, time.Since(start))
+	})
+}
+
+func TestRetryResponseTimeout(t *testing.T) {
+	for _, retryAfter := range []string{"", "0", "2"} {
+		t.Run("RetryAfter="+retryAfter, func(t *testing.T) {
+			synctest.Test(t, func(t *testing.T) {
+				pool := &BackoffPool{}
+				defer pool.Reset()
+				c := &Cache{opt: Opt{
+					Timeout:     3 * time.Second,
+					BackoffPool: pool,
+					Client: &http.Client{Transport: roundTripFunc(func(req *http.Request) (*http.Response, error) {
+						time.Sleep(100 * time.Millisecond)
+						return &http.Response{
+							StatusCode: http.StatusServiceUnavailable,
+							Header:     http.Header{"Retry-After": []string{retryAfter}},
+							Body:       io.NopCloser(bytes.NewBufferString("no healthy upstream")),
+						}, nil
+					})},
+				}}
+				start := time.Now()
+				_, err := c.doWithRetries(context.Background(), &request{
+					method: http.MethodGet,
+					url:    "https://cache.example/test",
+				})
+				require.ErrorContains(t, err, "maximum timeout")
+				require.ErrorContains(t, err, "no healthy upstream")
+				var he HTTPError
+				require.ErrorAs(t, err, &he)
+				require.Equal(t, http.StatusServiceUnavailable, he.StatusCode)
+				require.LessOrEqual(t, time.Since(start), 3100*time.Millisecond)
+			})
+		})
+	}
+}
+
+func TestRetryAttemptDeadline(t *testing.T) {
+	for _, tc := range []struct {
+		name        string
+		callerLimit time.Duration
+		stallBody   bool
+	}{
+		{
+			name:        "headers",
+			callerLimit: 8 * time.Second,
+		},
+		{
+			name:        "error body",
+			callerLimit: 8 * time.Second,
+			stallBody:   true,
+		},
+		{
+			name:        "caller deadline during headers",
+			callerLimit: time.Second,
+		},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			synctest.Test(t, func(t *testing.T) {
+				cause := errors.New("caller stopped")
+				ctx, cancel := context.WithTimeoutCause(t.Context(), tc.callerLimit, cause)
+				defer cancel()
+				start := time.Now()
+				attempts := 0
+				c := &Cache{opt: Opt{
+					Timeout:     2 * time.Second,
+					BackoffPool: &BackoffPool{},
+					Client: &http.Client{Transport: roundTripFunc(func(r *http.Request) (*http.Response, error) {
+						attempts++
+						if attempts == 1 {
+							return &http.Response{StatusCode: http.StatusServiceUnavailable, Body: io.NopCloser(strings.NewReader("unavailable"))}, nil
+						}
+						if !tc.stallBody {
+							<-r.Context().Done()
+							return nil, r.Context().Err()
+						}
+						return &http.Response{StatusCode: http.StatusBadGateway, Body: io.NopCloser(blockedReader{r.Context()})}, nil
+					})},
+				}}
+				_, err := c.doWithRetries(ctx, &request{method: http.MethodGet, url: "https://cache.example/test"})
+				require.Equal(t, 2, attempts)
+				require.Equal(t, min(tc.callerLimit, c.opt.Timeout), time.Since(start))
+				if tc.callerLimit < c.opt.Timeout {
+					require.ErrorIs(t, err, context.DeadlineExceeded)
+					require.ErrorIs(t, err, cause)
+					require.ErrorContains(t, err, "unavailable")
+					return
+				}
+				require.NoError(t, ctx.Err())
+				require.ErrorContains(t, err, "maximum timeout reached")
+				var he HTTPError
+				require.ErrorAs(t, err, &he)
+				require.Equal(t, http.StatusServiceUnavailable, he.StatusCode)
+			})
+		})
+	}
+}
+
+func TestFirstRetryableBodyDeadline(t *testing.T) {
+	for _, status := range []int{http.StatusTooManyRequests, http.StatusBadGateway, http.StatusServiceUnavailable, http.StatusGatewayTimeout} {
+		t.Run(http.StatusText(status), func(t *testing.T) {
+			synctest.Test(t, func(t *testing.T) {
+				ctx, cancel := context.WithTimeout(t.Context(), 8*time.Second)
+				defer cancel()
+				start := time.Now()
+				attempts := 0
+				c := &Cache{opt: Opt{
+					Timeout:     2 * time.Second,
+					BackoffPool: &BackoffPool{},
+					Client: &http.Client{Transport: roundTripFunc(func(r *http.Request) (*http.Response, error) {
+						attempts++
+						time.Sleep(time.Second)
+						return &http.Response{StatusCode: status, Body: io.NopCloser(blockedReader{r.Context()})}, nil
+					})},
+				}}
+				_, err := c.doWithRetries(ctx, &request{method: http.MethodGet, url: "https://cache.example/test"})
+				require.Equal(t, c.opt.Timeout, time.Since(start))
+				require.Equal(t, 1, attempts)
+				require.NoError(t, ctx.Err())
+				require.NotErrorIs(t, err, context.Canceled)
+				require.ErrorContains(t, err, "maximum timeout reached")
+				var he HTTPError
+				require.ErrorAs(t, err, &he)
+				require.Equal(t, status, he.StatusCode)
+			})
+		})
+	}
+}
+
+func TestRetryBudgetStartsNoTimerOnFirstAttempt(t *testing.T) {
+	synctest.Test(t, func(t *testing.T) {
+		c := &Cache{opt: Opt{
+			Timeout:     time.Second,
+			BackoffPool: &BackoffPool{},
+			Client: &http.Client{Transport: roundTripFunc(func(r *http.Request) (*http.Response, error) {
+				time.Sleep(2 * time.Second)
+				require.NoError(t, r.Context().Err())
+				return &http.Response{StatusCode: http.StatusOK, Body: http.NoBody}, nil
+			})},
+		}}
+		resp, err := c.doWithRetries(t.Context(), &request{method: http.MethodGet, url: "https://cache.example/test"})
+		require.NoError(t, err)
+		require.NoError(t, resp.Body.Close())
+	})
+}
+
+type blockedReader struct{ ctx context.Context }
+
+func (r blockedReader) Read([]byte) (int, error) {
+	<-r.ctx.Done()
+	return 0, r.ctx.Err()
+}
+
+func TestRetrySuccessBodyOutlivesDeadline(t *testing.T) {
+	synctest.Test(t, func(t *testing.T) {
+		var attemptCtx context.Context
+		c := &Cache{opt: Opt{
+			Timeout:     2 * time.Second,
+			BackoffPool: &BackoffPool{},
+			Client: &http.Client{Transport: roundTripFunc(func(r *http.Request) (*http.Response, error) {
+				if attemptCtx == nil {
+					attemptCtx = r.Context()
+					return &http.Response{StatusCode: http.StatusServiceUnavailable, Body: http.NoBody}, nil
+				}
+				attemptCtx = r.Context()
+				return &http.Response{StatusCode: http.StatusOK, Body: io.NopCloser(strings.NewReader("cache entry"))}, nil
+			})},
+		}}
+		resp, err := c.doWithRetries(t.Context(), &request{method: http.MethodGet, url: "https://cache.example/test"})
+		require.NoError(t, err)
+		time.Sleep(c.opt.Timeout)
+		require.NoError(t, attemptCtx.Err())
+		data, err := io.ReadAll(resp.Body)
+		require.NoError(t, err)
+		require.Equal(t, "cache entry", string(data))
+		require.NoError(t, resp.Body.Close())
+		require.ErrorIs(t, attemptCtx.Err(), context.Canceled)
+	})
+}
+
+func TestRetryDelayExhaustsBudget(t *testing.T) {
+	for _, tc := range []struct {
+		name       string
+		timeout    time.Duration
+		retryAfter string
+	}{
+		{
+			name:    "backoff exceeds budget",
+			timeout: 100 * time.Millisecond,
+		},
+		{
+			name:       "retry after equals budget",
+			timeout:    time.Second,
+			retryAfter: "1",
+		},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			synctest.Test(t, func(t *testing.T) {
+				attempts := 0
+				c := &Cache{opt: Opt{
+					Timeout:     tc.timeout,
+					BackoffPool: &BackoffPool{},
+					Client: &http.Client{Transport: roundTripFunc(func(*http.Request) (*http.Response, error) {
+						attempts++
+						return &http.Response{
+							StatusCode: http.StatusServiceUnavailable,
+							Header:     http.Header{"Retry-After": {tc.retryAfter}},
+							Body:       http.NoBody,
+						}, nil
+					})},
+				}}
+				start := time.Now()
+				_, err := c.doWithRetries(t.Context(), &request{method: http.MethodGet, url: "https://cache.example/test"})
+				var he HTTPError
+				require.ErrorAs(t, err, &he)
+				require.Equal(t, http.StatusServiceUnavailable, he.StatusCode)
+				require.Equal(t, 1, attempts)
+				require.Zero(t, time.Since(start))
+			})
+		})
+	}
+}
+
+func TestRetryAfterMinimum(t *testing.T) {
+	for _, header := range []string{"0", "5", "date"} {
+		t.Run(header, func(t *testing.T) {
+			synctest.Test(t, func(t *testing.T) {
+				start := time.Now()
+				value := header
+				if value == "date" {
+					value = start.Add(5 * time.Second).UTC().Format(http.TimeFormat)
+				}
+				attempts := 0
+				failedBody := &retryTestBody{Reader: io.MultiReader(bytes.NewBufferString("unavailable"), iotest.ErrReader(io.ErrUnexpectedEOF))}
+				c := &Cache{opt: Opt{
+					Timeout:     time.Minute,
+					BackoffPool: &BackoffPool{},
+					Client: &http.Client{Transport: roundTripFunc(func(*http.Request) (*http.Response, error) {
+						attempts++
+						if attempts == 1 {
+							return &http.Response{
+								StatusCode: http.StatusServiceUnavailable,
+								Header:     http.Header{"Retry-After": {value}},
+								Body:       failedBody,
+							}, nil
+						}
+						require.True(t, failedBody.closed)
+						return &http.Response{StatusCode: http.StatusOK, Body: http.NoBody}, nil
+					})},
+				}}
+				resp, err := c.doWithRetries(t.Context(), &request{
+					method: http.MethodGet,
+					url:    "https://cache.example/test",
+				})
+				require.NoError(t, err)
+				resp.Body.Close()
+				require.Equal(t, 2, attempts)
+				if header == "0" {
+					require.GreaterOrEqual(t, time.Since(start), minBackoff/2)
+					require.Less(t, time.Since(start), minBackoff)
+				} else {
+					require.Equal(t, 5*time.Second, time.Since(start))
+				}
+			})
+		})
+	}
+}
+
+func TestRetryCancellation(t *testing.T) {
+	for _, header := range []string{"", "30", "malformed"} {
+		t.Run("RetryAfter="+header, func(t *testing.T) {
+			synctest.Test(t, func(t *testing.T) {
+				ctx, cancel := context.WithCancel(t.Context())
+				defer cancel()
+				pool := &BackoffPool{}
+				defer pool.Reset()
+				body := &retryTestBody{Reader: bytes.NewBufferString("unavailable")}
+				attempts := 0
+				c := &Cache{opt: Opt{
+					Timeout:     time.Minute,
+					BackoffPool: pool,
+					Client: &http.Client{Transport: roundTripFunc(func(*http.Request) (*http.Response, error) {
+						attempts++
+						return &http.Response{
+							StatusCode: http.StatusTooManyRequests,
+							Header:     http.Header{"Retry-After": {header}},
+							Body:       body,
+						}, nil
+					})},
+				}}
+				done := make(chan error, 1)
+				go func() {
+					_, err := c.doWithRetries(ctx, &request{
+						method: http.MethodGet,
+						url:    "https://cache.example/test",
+					})
+					done <- err
+				}()
+				synctest.Wait()
+				require.True(t, body.closed)
+				start := time.Now()
+				cancel()
+				err := <-done
+				require.ErrorIs(t, err, context.Canceled)
+				require.ErrorContains(t, err, "unexpected status 429: unavailable")
+				require.Equal(t, 1, attempts)
+				require.Zero(t, time.Since(start))
+			})
+		})
+	}
+}
+
+func TestRetryCancellationCause(t *testing.T) {
+	cause := errors.New("caller stopped")
+	canceled, cancel := context.WithCancelCause(t.Context())
+	cancel(cause)
+	expired, stop := context.WithDeadlineCause(t.Context(), time.Now().Add(-time.Second), cause)
+	defer stop()
+
+	for _, ctx := range []context.Context{canceled, expired} {
+		t.Run(ctx.Err().Error(), func(t *testing.T) {
+			for _, lastErr := range []error{nil, errors.New("HTTP 503")} {
+				err := retryWaitError(ctx, ctx.Err(), lastErr)
+				require.ErrorIs(t, err, ctx.Err())
+				require.ErrorIs(t, err, cause)
+				require.Equal(t, cause, errors.Cause(err))
+				if lastErr != nil {
+					require.EqualError(t, err, "last cache response: HTTP 503: caller stopped")
+				} else {
+					require.EqualError(t, err, "caller stopped")
+				}
+			}
+		})
+	}
+}
+
+type retryTestBody struct {
+	io.Reader
+	closed bool
+}
+
+func (b *retryTestBody) Close() error {
+	b.closed = true
+	return nil
 }
 
 func TestTokenScopes(t *testing.T) {
@@ -404,37 +1148,23 @@ func TestMutableUploadError(t *testing.T) {
 	require.False(t, committed)
 }
 
-func TestParseRetryAfter(t *testing.T) {
-	t.Run("seconds", func(t *testing.T) {
-		delay, ok := parseRetryAfter("5")
-		require.True(t, ok)
-		require.Equal(t, 5*time.Second, delay)
-	})
-
-	t.Run("negative-seconds", func(t *testing.T) {
-		delay, ok := parseRetryAfter("-1")
-		require.True(t, ok)
-		require.Equal(t, time.Duration(0), delay)
-	})
-
-	t.Run("http-date", func(t *testing.T) {
-		target := time.Now().Add(500 * time.Millisecond).UTC()
-		delay, ok := parseRetryAfter(target.Format(http.TimeFormat))
-		require.True(t, ok)
-		require.GreaterOrEqual(t, delay, time.Duration(0))
-		require.LessOrEqual(t, delay, 2*time.Second)
-	})
-
-	t.Run("invalid", func(t *testing.T) {
-		delay, ok := parseRetryAfter("nope")
-		require.False(t, ok)
-		require.Equal(t, time.Duration(0), delay)
-	})
-
-	t.Run("empty", func(t *testing.T) {
-		delay, ok := parseRetryAfter("  ")
-		require.False(t, ok)
-		require.Equal(t, time.Duration(0), delay)
+func TestRetryAfterDelay(t *testing.T) {
+	synctest.Test(t, func(t *testing.T) {
+		check := func(header string, want time.Duration, valid bool) {
+			t.Helper()
+			got, ok := retryAfterDelay(header)
+			require.Equal(t, valid, ok, header)
+			require.Equal(t, want, got, header)
+		}
+		check("5", 5*time.Second, true)
+		check(time.Now().Add(5*time.Second).UTC().Format(http.TimeFormat), 5*time.Second, true)
+		check("0", 0, true)
+		for _, header := range []string{"-1", "  ", "nope", "184467440737095516160junk"} {
+			check(header, 0, false)
+		}
+		for _, header := range []string{"9223372037", "18446744073709551616"} {
+			check(header, time.Duration(math.MaxInt64), true)
+		}
 	})
 }
 
@@ -452,6 +1182,31 @@ func TestV2TwirpError(t *testing.T) {
 			response: `{"code":"already_exists","msg":"cache entry for key already exists"}`,
 			want:     "cache entry for key already exists",
 			exist:    true,
+		},
+		{
+			name:     "cache entry for key without type",
+			status:   http.StatusConflict,
+			response: `{"message":"cache entry for key already exists"}`,
+			want:     "cache entry for key already exists",
+			exist:    true,
+		},
+		{
+			name:     "unrelated conflict",
+			status:   http.StatusConflict,
+			response: `{"code":"aborted","msg":"cache entry already exists"}`,
+			want:     "cache entry already exists",
+		},
+		{
+			name:     "unrelated message without type",
+			status:   http.StatusConflict,
+			response: `{"message":"a conflicting operation already exists"}`,
+			want:     "a conflicting operation already exists",
+		},
+		{
+			name:     "cache entry message without conflict status",
+			status:   http.StatusBadRequest,
+			response: `{"message":"cache entry already exists"}`,
+			want:     "cache entry already exists",
 		},
 		{
 			name:     "without msg",

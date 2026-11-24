@@ -27,7 +27,7 @@ func (c *Cache) reserveV2(ctx context.Context, key string) (string, error) {
 	Log("save cache req %s body=%s", req.url, dt)
 	resp, err := c.doWithRetries(ctx, req)
 	if err != nil {
-		return "", errors.WithStack(err)
+		return "", req.reserveError(err)
 	}
 	defer resp.Body.Close()
 
@@ -47,7 +47,11 @@ func (c *Cache) reserveV2(ctx context.Context, key string) (string, error) {
 
 	if !cr.OK {
 		if cr.Message != "" {
-			return "", errors.Errorf("failed to reserve cache: %s", cr.Message)
+			err := errors.Errorf("failed to reserve cache: %s", cr.Message)
+			if isCacheEntryExistsMessage(cr.Message) {
+				return "", req.reservationConflict(err)
+			}
+			return "", err
 		}
 		return "", errors.New("failed to reserve cache")
 	}

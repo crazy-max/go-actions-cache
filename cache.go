@@ -8,6 +8,7 @@ import (
 	"encoding/json"
 	"fmt"
 	"io"
+	"math"
 	"net/http"
 	"net/url"
 	"os"
@@ -259,6 +260,7 @@ func (c *Cache) loadV1(ctx context.Context, keys ...string) (*Entry, error) {
 	if err != nil {
 		return nil, errors.WithStack(err)
 	}
+	defer resp.Body.Close()
 	var ce Entry
 	dt, err := io.ReadAll(io.LimitReader(resp.Body, 32*1024))
 	if err != nil {
@@ -306,8 +308,9 @@ func (c *Cache) reserveV1(ctx context.Context, key string) (int, error) {
 	Log("save cache req %s body=%s", req.url, dt)
 	resp, err := c.doWithRetries(ctx, req)
 	if err != nil {
-		return 0, errors.WithStack(err)
+		return 0, req.reserveError(err)
 	}
+	defer resp.Body.Close()
 
 	dt, err = io.ReadAll(io.LimitReader(resp.Body, 32*1024))
 	if err != nil {
@@ -347,6 +350,7 @@ func (c *Cache) commitV1(ctx context.Context, id string, size int64) error {
 	}
 	dt, err = io.ReadAll(io.LimitReader(resp.Body, 32*1024))
 	if err != nil {
+		resp.Body.Close()
 		return err
 	}
 	if len(dt) != 0 {
@@ -392,15 +396,17 @@ func (c *Cache) uploadV1(ctx context.Context, id string, b Blob) error {
 }
 
 func (c *Cache) Save(ctx context.Context, key string, b Blob) error {
-	id, url, err := c.reserve(ctx, key)
+	id, uploadURL, err := c.reserve(ctx, key)
 	if err != nil {
+		var conflict reservationConflictError
+		if errors.As(err, &conflict) {
+			return conflict.error
+		}
 		return err
 	}
-
-	if err := c.upload(ctx, url, b); err != nil {
+	if err := c.upload(ctx, uploadURL, b); err != nil {
 		return err
 	}
-
 	return c.commit(ctx, id, b.Size())
 }
 
@@ -448,12 +454,13 @@ loop0:
 			idx++
 			cacheID, url, err = c.reserve(ctx, fmt.Sprintf("%s#%d", key, idx))
 			if err != nil {
-				if errors.Is(err, os.ErrExist) {
+				var conflict reservationConflictError
+				if errors.As(err, &conflict) {
 					if blocked <= forceTimeout {
 						blocked += 2 * time.Second
 						select {
 						case <-ctx.Done():
-							return ctx.Err()
+							return retryWaitError(ctx, ctx.Err(), conflict)
 						case <-time.After(2 * time.Second):
 						}
 						continue loop0
@@ -485,6 +492,7 @@ func (c *Cache) uploadChunk(ctx context.Context, id string, ra io.ReaderAt, off,
 	}
 	dt, err := io.ReadAll(io.LimitReader(resp.Body, 32*1024))
 	if err != nil {
+		resp.Body.Close()
 		return errors.WithStack(err)
 	}
 	if len(dt) != 0 {
@@ -506,76 +514,161 @@ func (c *Cache) newRequest(method, url string, body func() io.Reader) *request {
 	}
 }
 
+func (r *request) reserveError(err error) error {
+	var apiErr apiResponseError
+	if errors.As(err, &apiErr) && apiErr.Is(os.ErrExist) {
+		return r.reservationConflict(errors.WithStack(err))
+	}
+	return errors.WithStack(err)
+}
+
+func (r *request) reservationConflict(err error) error {
+	if r.serverErr != nil {
+		// The previous attempt may have reserved the key without returning an upload handle.
+		err = errors.Wrapf(r.serverErr, "retry returned %v", err)
+	}
+	return reservationConflictError{err}
+}
+
 func (c *Cache) doWithRetries(ctx context.Context, r *request) (*http.Response, error) {
 	var lastErr error
-	max := time.Now().Add(c.opt.Timeout)
+	backoff := minBackoff
+	deadline := time.Now().Add(c.opt.Timeout)
 	for {
-		if err1 := c.opt.BackoffPool.Wait(ctx, time.Until(max)); err1 != nil {
-			if lastErr != nil {
-				return nil, errors.Wrapf(lastErr, "%v", err1)
-			}
-			return nil, err1
+		if err1 := c.opt.BackoffPool.Wait(ctx, time.Until(deadline)); err1 != nil {
+			return nil, retryWaitError(ctx, err1, lastErr)
+		}
+		if lastErr != nil && time.Until(deadline) <= 0 {
+			return nil, errors.Wrap(lastErr, "maximum timeout reached")
 		}
 		req, err := r.httpReq()
 		if err != nil {
 			return nil, err
 		}
-		req = req.WithContext(ctx)
-
-		var resp *http.Response
-		resp, err = c.opt.Client.Do(req)
-		if err != nil {
-			return nil, errors.WithStack(err)
+		resp, err := c.doAttempt(ctx, req, deadline, lastErr)
+		if err == nil {
+			c.opt.BackoffPool.Reset()
+			return resp, nil
 		}
-		if err := checkResponse(resp); err != nil {
-			var he HTTPError
-			if errors.As(err, &he) {
-				if he.StatusCode == http.StatusTooManyRequests {
-					resp.Body.Close()
-					if retryAfter, ok := parseRetryAfter(resp.Header.Get("Retry-After")); ok {
-						if err1 := sleepWithTimeout(ctx, retryAfter, time.Until(max)); err1 != nil {
-							return nil, errors.Wrapf(err, "%v", err1)
-						}
-					} else {
-						c.opt.BackoffPool.Delay()
-					}
-					lastErr = err
-					continue
-				}
-			}
-			resp.Body.Close()
+		if resp == nil {
+			return nil, err
+		}
+		if !isRetryableStatus(resp.StatusCode) {
 			c.opt.BackoffPool.Reset()
 			return nil, err
 		}
-		c.opt.BackoffPool.Reset()
-		return resp, nil
+		if resp.StatusCode != http.StatusTooManyRequests {
+			r.serverErr = err
+		}
+		lastErr = err
+		delay, valid := retryAfterDelay(resp.Header.Get("Retry-After"))
+		if resp.StatusCode == http.StatusTooManyRequests && !valid {
+			c.opt.BackoffPool.Delay()
+			continue
+		}
+		delay = max(delay, jitter(backoff))
+		backoff = min(2*backoff, maxBackoff)
+		if err1 := sleepWithTimeout(ctx, delay, time.Until(deadline)); err1 != nil {
+			return nil, retryWaitError(ctx, err1, err)
+		}
 	}
 }
 
-func parseRetryAfter(header string) (time.Duration, bool) {
+// On an HTTP error, return the headers with the body already closed.
+func (c *Cache) doAttempt(ctx context.Context, req *http.Request, deadline time.Time, lastErr error) (*http.Response, error) {
+	attemptCtx, cancel := context.WithCancel(ctx)
+	var timer *time.Timer
+	if lastErr != nil {
+		timer = time.AfterFunc(time.Until(deadline), cancel)
+	}
+	stopTimer := func() bool {
+		return timer != nil && (!timer.Stop() || ctx.Err() != nil)
+	}
+
+	resp, err := c.opt.Client.Do(req.WithContext(attemptCtx))
+	if err != nil {
+		cancel()
+		if stopTimer() {
+			return nil, retryWaitError(ctx, errors.New("maximum timeout reached"), lastErr)
+		}
+		return nil, errors.WithStack(err)
+	}
+	if timer == nil && isRetryableStatus(resp.StatusCode) {
+		// The initial upload and headers can outlive the retry budget. Once
+		// the service reports a retryable status, bound the diagnostic read.
+		timer = time.AfterFunc(time.Until(deadline), cancel)
+	}
+	err = checkResponse(resp)
+	if stopTimer() {
+		cancel()
+		resp.Body.Close()
+		if lastErr == nil {
+			// The status arrived even if the body read was canceled by our timer.
+			lastErr = HTTPError{StatusCode: resp.StatusCode, Err: errors.Errorf("unexpected status %d", resp.StatusCode)}
+		}
+		return nil, retryWaitError(ctx, errors.New("maximum timeout reached"), lastErr)
+	}
+	if err != nil {
+		cancel()
+		resp.Body.Close()
+		return resp, err
+	}
+	resp.Body = &retryResponseBody{resp.Body, cancel}
+	return resp, nil
+}
+
+func isRetryableStatus(status int) bool {
+	switch status {
+	case http.StatusTooManyRequests, http.StatusBadGateway, http.StatusServiceUnavailable, http.StatusGatewayTimeout:
+		return true
+	default:
+		return false
+	}
+}
+
+type retryResponseBody struct {
+	io.ReadCloser
+	cancel context.CancelFunc
+}
+
+func (b *retryResponseBody) Close() error {
+	defer b.cancel()
+	return b.ReadCloser.Close()
+}
+
+func retryWaitError(ctx context.Context, waitErr, lastErr error) error {
+	if cause := context.Cause(ctx); cause != nil {
+		if ctxErr := ctx.Err(); !errors.Is(cause, ctxErr) {
+			cause = cancellationError{cause, ctxErr}
+		}
+		if lastErr != nil {
+			return errors.Wrapf(cause, "last cache response: %v", lastErr)
+		}
+		return cause
+	}
+	if lastErr == nil {
+		return waitErr
+	}
+	return errors.Wrapf(lastErr, "%v", waitErr)
+}
+
+func retryAfterDelay(header string) (time.Duration, bool) {
 	header = strings.TrimSpace(header)
 	if header == "" {
 		return 0, false
 	}
-
-	secs, err := strconv.Atoi(header)
-	if err == nil {
-		if secs < 0 {
-			return 0, true
+	if strings.TrimLeft(header, "0123456789") == "" {
+		seconds, err := strconv.ParseInt(header, 10, 64)
+		if err != nil || seconds > math.MaxInt64/int64(time.Second) {
+			return time.Duration(math.MaxInt64), true
 		}
-		return time.Duration(secs) * time.Second, true
+		return time.Duration(seconds) * time.Second, true
 	}
-
-	tm, err := http.ParseTime(header)
+	date, err := http.ParseTime(header)
 	if err != nil {
 		return 0, false
 	}
-
-	delay := time.Until(tm)
-	if delay < 0 {
-		delay = 0
-	}
-	return delay, true
+	return max(time.Until(date), 0), true
 }
 
 func sleepWithTimeout(ctx context.Context, delay, timeout time.Duration) error {
@@ -586,8 +679,8 @@ func sleepWithTimeout(ctx context.Context, delay, timeout time.Duration) error {
 		return errors.Errorf("maximum timeout reached")
 	}
 
-	if delay > timeout {
-		return errors.Errorf("requested delay %.2fs exceeds maximum timeout %v", delay.Seconds(), timeout)
+	if delay >= timeout {
+		return errors.Errorf("requested delay %v leaves no time to retry within maximum timeout %v", delay, timeout)
 	}
 
 	select {
@@ -699,10 +792,11 @@ func (ce *Entry) Download(ctx context.Context) ReaderAtCloser {
 }
 
 type request struct {
-	method  string
-	url     string
-	body    func() io.Reader
-	headers map[string]string
+	method    string
+	url       string
+	body      func() io.Reader
+	headers   map[string]string
+	serverErr error // Most recent 5xx from this request, for reservation conflict handling.
 }
 
 func (r *request) httpReq() (*http.Request, error) {
@@ -765,15 +859,49 @@ func (e HTTPError) Unwrap() error {
 	return e.Err
 }
 
+const cacheAlreadyExists = "ArtifactCacheItemAlreadyExistsException"
+
+func isCacheEntryExistsMessage(message string) bool {
+	return strings.EqualFold(strings.TrimSpace(message), "cache entry already exists")
+}
+
+// Keep the decoded API details available through errors.As. Only a cache-key
+// conflict reported with HTTP 409 is actionable on an HTTP response.
+type apiResponseError struct {
+	GithubAPIError
+	status int
+}
+
+func (e apiResponseError) Is(target error) bool {
+	if target != os.ErrExist || e.status != http.StatusConflict {
+		return false
+	}
+	if e.TypeKey != "" {
+		return e.TypeKey == cacheAlreadyExists
+	}
+	return isCacheEntryExistsMessage(e.Message) || strings.EqualFold(strings.TrimSpace(e.Message), "cache entry for key already exists")
+}
+
+func (e apiResponseError) As(target any) bool {
+	if dst, ok := target.(*GithubAPIError); ok {
+		*dst = e.GithubAPIError
+		return true
+	}
+	return false
+}
+
 func checkResponse(resp *http.Response) error {
 	if resp.StatusCode >= 200 && resp.StatusCode < 300 {
 		return nil
 	}
 	dt, err := io.ReadAll(utfbom.SkipOnly(io.LimitReader(resp.Body, 32*1024)))
 	if err != nil {
-		return errors.WithStack(err)
+		return HTTPError{
+			StatusCode: resp.StatusCode,
+			Err:        errors.Wrapf(err, "unexpected status %d", resp.StatusCode),
+		}
 	}
-	var gae GithubAPIError
+	gae := apiResponseError{status: resp.StatusCode}
 	if err1 := json.Unmarshal(dt, &gae); err1 != nil {
 		err = errors.Errorf("unexpected status %d: %s", resp.StatusCode, dt)
 	} else if gae.Message != "" {
@@ -789,7 +917,7 @@ func checkResponse(resp *http.Response) error {
 				gae.Message = errorV2.Code
 			}
 			if errorV2.Code == "already_exists" {
-				errorV2.Code = "ArtifactCacheItemAlreadyExistsException"
+				errorV2.Code = cacheAlreadyExists
 			}
 			gae.TypeKey = errorV2.Code
 			err = errors.WithStack(gae)
@@ -821,4 +949,27 @@ func decryptToken(enc, pass string) (string, string, error) {
 		return "", "", errors.Errorf("invalid decrypt contents %s", buf.String())
 	}
 	return string(parts[0]), strings.TrimSpace(string(parts[1])), nil
+}
+
+// SaveMutable can recover from a reservation conflict by advancing the key.
+type reservationConflictError struct {
+	error
+}
+
+func (e reservationConflictError) Unwrap() error {
+	return e.error
+}
+
+// A custom cancellation cause and the context sentinel are both matchable.
+type cancellationError struct {
+	error
+	ctxErr error
+}
+
+func (e cancellationError) Unwrap() []error {
+	return []error{e.error, e.ctxErr}
+}
+
+func (e cancellationError) Cause() error {
+	return e.error
 }
