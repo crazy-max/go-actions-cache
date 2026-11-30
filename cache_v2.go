@@ -4,14 +4,17 @@ import (
 	"bytes"
 	"context"
 	"encoding/json"
+	"fmt"
 	"io"
 	"net/http"
+	"net/url"
 	"strings"
 	"time"
 
 	"github.com/Azure/azure-sdk-for-go/sdk/azcore"
 	"github.com/Azure/azure-sdk-for-go/sdk/azcore/policy"
 	"github.com/Azure/azure-sdk-for-go/sdk/storage/azblob/blob"
+	"github.com/Azure/azure-sdk-for-go/sdk/storage/azblob/bloberror"
 	"github.com/Azure/azure-sdk-for-go/sdk/storage/azblob/blockblob"
 	"github.com/pkg/errors"
 )
@@ -80,36 +83,87 @@ func (c *Cache) uploadV2(ctx context.Context, url string, b Blob) error {
 }
 
 func (ce *Entry) downloadV2(ctx context.Context) ReaderAtCloser {
+	downloadURL := ce.URL
+	var opened bool
+	var etag *azcore.ETag
 	return toReaderAtCloser(func(offset int64) (io.ReadCloser, error) {
+		opts := &blob.DownloadStreamOptions{Range: blob.HTTPRange{Offset: offset}}
+		if opened {
+			if etag == nil {
+				return nil, errors.New("cannot reopen cache blob without an ETag")
+			}
+			opts.AccessConditions = &blob.AccessConditions{ModifiedAccessConditions: &blob.ModifiedAccessConditions{IfMatch: etag}}
+		}
 		var retried bool
 		for {
-			client, err := blockblob.NewClientWithNoCredential(ce.URL, azureOptions)
+			client, err := blockblob.NewClientWithNoCredential(downloadURL, azureOptions)
 			if err != nil {
 				return nil, errors.WithStack(err)
 			}
-			resp, err := client.DownloadStream(ctx, &blob.DownloadStreamOptions{
-				Range: blob.HTTPRange{Offset: offset},
-			})
-			if err != nil {
-				if !retried {
-					// the URL might have expired, so we try to load it again
-					retried = true
-					var respErr *azcore.ResponseError
-					if errors.As(err, &respErr) {
-						if respErr.StatusCode == http.StatusForbidden || respErr.StatusCode == http.StatusUnauthorized {
-							Log("reload download URL because error %v", err)
-							if err := ce.reload(ctx); err != nil {
-								return nil, errors.WithStack(err)
-							}
-							continue // retry with the new URL
-						}
-					}
+			resp, err := client.DownloadStream(ctx, opts)
+			if err == nil {
+				if !opened {
+					opened = true
+					etag = resp.ETag
 				}
+				return resp.Body, nil
+			}
+
+			var respErr *azcore.ResponseError
+			if retried || ce.reload == nil || !errors.As(err, &respErr) {
 				return nil, errors.WithStack(err)
 			}
-			return resp.Body, nil
+			// The signed URL may have expired or may point to a blob that no longer exists.
+			missingBlob := respErr.StatusCode == http.StatusNotFound && respErr.ErrorCode == string(bloberror.BlobNotFound)
+			if respErr.StatusCode != http.StatusForbidden && respErr.StatusCode != http.StatusUnauthorized && !missingBlob {
+				return nil, errors.WithStack(err)
+			}
+			Log("reload download URL because error %v", err)
+			freshURL, reloadErr := ce.reload(ctx)
+			if reloadErr != nil {
+				return nil, fmt.Errorf("%w: reload download URL: %w", err, reloadErr)
+			}
+			// An ETag identifies a revision within one blob resource.
+			if opened && !sameBlobResource(downloadURL, freshURL) {
+				return nil, errors.Wrap(err, "refreshed URL points to a different cache blob")
+			}
+			downloadURL = freshURL
+			retried = true
 		}
 	})
+}
+
+func sameBlobResource(a, b string) bool {
+	resource := func(raw string) (string, error) {
+		u, err := url.Parse(raw)
+		if err != nil {
+			return "", err
+		}
+		query, err := url.ParseQuery(u.RawQuery)
+		if err != nil {
+			return "", err
+		}
+		selectors := url.Values{}
+		for k, values := range query {
+			switch k = strings.ToLower(k); k {
+			case "snapshot", "versionid":
+				if selectors.Has(k) || len(values) != 1 {
+					return "", errors.New("ambiguous blob version")
+				}
+				selectors[k] = values
+			}
+		}
+		u.RawQuery = selectors.Encode()
+		u.ForceQuery = false
+		u.Fragment = ""
+		return u.String(), nil
+	}
+	left, err := resource(a)
+	if err != nil {
+		return false
+	}
+	right, err := resource(b)
+	return err == nil && left == right
 }
 
 func (c *Cache) commitV2(ctx context.Context, key string, size int64) error {
@@ -165,6 +219,26 @@ func (c *Cache) commitV2(ctx context.Context, key string, size int64) error {
 }
 
 func (c *Cache) loadV2(ctx context.Context, keys ...string) (*Entry, error) {
+	lookupVersion := version(keys[0])
+	ce, err := c.lookupV2(ctx, lookupVersion, keys...)
+	if err != nil || ce == nil {
+		return ce, err
+	}
+	matchedKey := ce.Key
+	ce.reload = func(ctx context.Context) (string, error) {
+		v, err := c.lookupV2(ctx, lookupVersion, matchedKey)
+		if err != nil {
+			return "", err
+		}
+		if v == nil || v.Key != matchedKey {
+			return "", errors.New("cache entry no longer exists")
+		}
+		return v.URL, nil
+	}
+	return ce, nil
+}
+
+func (c *Cache) lookupV2(ctx context.Context, lookupVersion string, keys ...string) (*Entry, error) {
 	var payload = struct {
 		Key         string   `json:"key"`
 		RestoreKeys []string `json:"restore_keys"`
@@ -172,7 +246,7 @@ func (c *Cache) loadV2(ctx context.Context, keys ...string) (*Entry, error) {
 	}{
 		Key:         keys[0],
 		RestoreKeys: keys,
-		Version:     version(keys[0]),
+		Version:     lookupVersion,
 	}
 	dt, err := json.Marshal(payload)
 	if err != nil {
@@ -213,18 +287,6 @@ func (c *Cache) loadV2(ctx context.Context, keys ...string) (*Entry, error) {
 	ce.URL = val.SignedDownloadURL
 	ce.IsAzureBlob = true
 	ce.client = c.opt.Client
-	ce.reload = func(ctx context.Context) error {
-		v, err := c.loadV2(ctx, keys...)
-		if err != nil {
-			return errors.WithStack(err)
-		}
-		if v == nil {
-			return errors.New("cache entry no longer exists")
-		}
-		ce.URL = v.URL
-		ce.Key = v.Key
-		return nil
-	}
 
 	return &ce, nil
 }

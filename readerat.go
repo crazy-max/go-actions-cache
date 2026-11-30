@@ -47,18 +47,14 @@ func (hrs *readerAtCloser) ReadAt(p []byte, off int64) (n int, err error) {
 		hrs.ra = ra
 		n, err = ra.ReadAt(p, off)
 	} else {
-		for {
+		for n < len(p) && err == nil {
 			var nn int
-			nn, err = hrs.rc.Read(p)
+			nn, err = hrs.rc.Read(p[n:])
 			n += nn
-			p = p[nn:]
-			if nn == len(p) || err != nil {
-				break
-			}
 		}
 	}
 
-	hrs.offset += int64(n)
+	hrs.offset = off + int64(n)
 	return
 }
 

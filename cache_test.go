@@ -3,15 +3,19 @@ package actionscache
 import (
 	"bytes"
 	"context"
+	"encoding/json"
 	"fmt"
 	"io"
 	"log"
 	"net/http"
 	"net/http/httptest"
 	"os"
+	"sync/atomic"
 	"testing"
+	"testing/iotest"
 	"time"
 
+	"github.com/Azure/azure-sdk-for-go/sdk/azcore"
 	"github.com/golang-jwt/jwt/v5"
 	"github.com/pkg/errors"
 	"github.com/stretchr/testify/require"
@@ -30,6 +34,234 @@ func TestCheckResponsePlainText(t *testing.T) {
 	var he HTTPError
 	require.ErrorAs(t, err, &he)
 	require.Equal(t, http.StatusServiceUnavailable, he.StatusCode)
+}
+
+func TestReaderAtShortReads(t *testing.T) {
+	reader := toReaderAtCloser(func(offset int64) (io.ReadCloser, error) {
+		return io.NopCloser(iotest.HalfReader(bytes.NewReader([]byte("abcdef")[offset:]))), nil
+	})
+	defer reader.Close()
+
+	buf := make([]byte, 6)
+	n, err := reader.ReadAt(buf, 0)
+	require.NoError(t, err)
+	require.Equal(t, "abcdef", string(buf[:n]))
+
+	n, err = reader.ReadAt(buf, 4)
+	require.ErrorIs(t, err, io.EOF)
+	require.Equal(t, "ef", string(buf[:n]))
+}
+
+func TestDownloadV2Refresh(t *testing.T) {
+	for _, tc := range []struct {
+		name         string
+		code         string
+		status       int
+		evicted      bool
+		differentKey bool
+		stillMissing bool
+		wantReloads  int
+		wantErr      string
+	}{
+		{
+			name:        "fresh URL",
+			code:        "BlobNotFound",
+			wantReloads: 1,
+		},
+		{
+			name:        "unauthorized",
+			status:      http.StatusUnauthorized,
+			wantReloads: 1,
+		},
+		{
+			name:        "forbidden",
+			status:      http.StatusForbidden,
+			wantReloads: 1,
+		},
+		{
+			name:         "fresh URL still missing",
+			code:         "BlobNotFound",
+			stillMissing: true,
+			wantReloads:  1,
+			wantErr:      "BlobNotFound",
+		},
+		{
+			name:        "entry evicted",
+			code:        "BlobNotFound",
+			evicted:     true,
+			wantReloads: 1,
+			wantErr:     "cache entry no longer exists",
+		},
+		{
+			name:         "different prefix match",
+			code:         "BlobNotFound",
+			differentKey: true,
+			wantReloads:  1,
+			wantErr:      "cache entry no longer exists",
+		},
+		{
+			name:    "unrelated 404",
+			code:    "ContainerNotFound",
+			wantErr: "ContainerNotFound",
+		},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+				if r.Header.Get("x-ms-range") != "bytes=3-" {
+					t.Errorf("unexpected range %q", r.Header.Get("x-ms-range"))
+				}
+				if r.URL.Path == "/old" || tc.stillMissing {
+					w.Header().Set("x-ms-error-code", tc.code)
+					status := tc.status
+					if status == 0 {
+						status = http.StatusNotFound
+					}
+					w.WriteHeader(status)
+					return
+				}
+				w.WriteHeader(http.StatusPartialContent)
+				io.WriteString(w, "barbaz")
+			}))
+			defer srv.Close()
+
+			var lookups atomic.Int32
+			api := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+				key, path := "prefix-a", "/old"
+				wantKey := "prefix-"
+				if lookups.Add(1) > 1 {
+					wantKey = "prefix-a"
+					if tc.differentKey {
+						key = "prefix-b"
+					}
+					path = "/new"
+				}
+				var payload struct {
+					Key         string
+					RestoreKeys []string `json:"restore_keys"`
+					Version     string
+				}
+				if err := json.NewDecoder(r.Body).Decode(&payload); err != nil {
+					t.Error(err)
+					return
+				}
+				if payload.Key != wantKey || len(payload.RestoreKeys) != 1 || payload.RestoreKeys[0] != wantKey || payload.Version != version("prefix-") {
+					t.Errorf("unexpected lookup for %q: %+v", wantKey, payload)
+				}
+				if tc.evicted && wantKey == "prefix-a" {
+					io.WriteString(w, `{"ok":false}`)
+					return
+				}
+				fmt.Fprintf(w, `{"ok":true,"matched_key":%q,"signed_download_url":%q}`, key, srv.URL+path)
+			}))
+			defer api.Close()
+
+			cache := &Cache{URL: api.URL, Token: &jwt.Token{}, opt: optsWithDefaults(Opt{Client: api.Client()})}
+			entry, err := cache.loadV2(t.Context(), "prefix-")
+			require.NoError(t, err)
+			require.NotNil(t, entry)
+			entry.Key = "changed by caller"
+			reader := entry.Download(t.Context())
+			defer reader.Close()
+			buf := make([]byte, 3)
+			n, err := reader.ReadAt(buf, 3)
+			require.Equal(t, tc.wantReloads+1, int(lookups.Load()))
+			if tc.wantErr != "" {
+				require.ErrorContains(t, err, tc.wantErr)
+				var responseErr *azcore.ResponseError
+				require.ErrorAs(t, err, &responseErr)
+				require.Equal(t, tc.code, responseErr.ErrorCode)
+				return
+			}
+			require.NoError(t, err)
+			require.Equal(t, "bar", string(buf[:n]))
+		})
+	}
+}
+
+func TestDownloadV2Reopen(t *testing.T) {
+	for _, tc := range []struct {
+		name    string
+		fresh   string
+		etag    string
+		wantErr string
+	}{
+		{
+			name:  "renewed signature",
+			fresh: "/blob?sig=new",
+			etag:  `"first"`,
+		},
+		{
+			name:    "changed contents",
+			fresh:   "/blob?sig=new",
+			etag:    `"second"`,
+			wantErr: "ConditionNotMet",
+		},
+		{
+			name:    "different path with same ETag",
+			fresh:   "/replacement?sig=new",
+			etag:    `"first"`,
+			wantErr: "different cache blob",
+		},
+		{
+			name:    "different snapshot",
+			fresh:   "/blob?snapshot=other",
+			wantErr: "different cache blob",
+		},
+		{
+			name:    "different version",
+			fresh:   "/blob?versionid=other",
+			wantErr: "different cache blob",
+		},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+				if r.Header.Get("x-ms-range") == "bytes=1-" {
+					w.Header().Set("ETag", `"first"`)
+					w.WriteHeader(http.StatusPartialContent)
+					io.WriteString(w, "123456789")
+					return
+				}
+				if r.Header.Get("If-Match") != `"first"` || r.Header.Get("x-ms-range") != "bytes=4-" {
+					t.Errorf("unexpected reopen headers: %v", r.Header)
+				}
+				if r.URL.Query().Get("sig") == "old" {
+					w.Header().Set("x-ms-error-code", "BlobNotFound")
+					w.WriteHeader(http.StatusNotFound)
+					return
+				}
+				if tc.wantErr == "different cache blob" {
+					t.Error("issued a GET for a different blob")
+				}
+				if r.Header.Get("If-Match") != tc.etag {
+					w.Header().Set("x-ms-error-code", "ConditionNotMet")
+					w.WriteHeader(http.StatusPreconditionFailed)
+					return
+				}
+				w.Header().Set("ETag", tc.etag)
+				w.WriteHeader(http.StatusPartialContent)
+				io.WriteString(w, "456789")
+			}))
+			defer srv.Close()
+			entry := Entry{URL: srv.URL + "/blob?sig=old", IsAzureBlob: true}
+			entry.reload = func(context.Context) (string, error) { return srv.URL + tc.fresh, nil }
+			reader := entry.Download(t.Context())
+			defer reader.Close()
+			p := make([]byte, 2)
+			_, err := reader.ReadAt(p, 1)
+			require.NoError(t, err)
+			require.Equal(t, "12", string(p))
+			_, err = reader.ReadAt(p, 4)
+			if tc.wantErr != "" {
+				require.ErrorContains(t, err, tc.wantErr)
+				return
+			}
+			require.NoError(t, err)
+			require.Equal(t, "45", string(p))
+			_, err = reader.ReadAt(p, 6)
+			require.NoError(t, err)
+			require.Equal(t, "67", string(p))
+		})
+	}
 }
 
 func TestTokenScopes(t *testing.T) {

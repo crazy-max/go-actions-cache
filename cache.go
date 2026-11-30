@@ -647,7 +647,7 @@ type Entry struct {
 	IsAzureBlob bool   `json:"isAzureBlob"`
 
 	client *http.Client
-	reload func(context.Context) error
+	reload func(context.Context) (string, error)
 }
 
 func (ce *Entry) WriteTo(ctx context.Context, w io.Writer) error {
